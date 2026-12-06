@@ -6,6 +6,16 @@
  * Uses `contextRefs` so index lookups and removals per `(context, type)`
  * run in O(1) without scanning `typeIndex` sets.
  *
+ * Behavior:
+ * - Registering the same listener twice for the same `(context, type)` is a no-op.
+ * - Handler arrays are replaced, never mutated in place; a listener removed
+ *   during a dispatch is not called afterwards.
+ * - A throwing handler is reported via `console.error` and does not stop the others.
+ * - Targeted dispatch (explicit or implicit context) is O(1); only a true
+ *   broadcast iterates the subscribers of the type.
+ * - The disconnect hook is re-armed after cleanup, so reconnected elements
+ *   are cleaned up again on their next detach.
+ *
  * Exposed on `window.eventbus` (frozen) by `setup.js` after import.
  *
  * @module event-bus
@@ -20,11 +30,13 @@ const contextListeners = new WeakMap();
 /** @type {WeakMap<HTMLElement, Map<string, WeakRef<HTMLElement>>>} */
 const contextRefs = new WeakMap();
 
-/** @type {WeakSet<HTMLElement>} */
-const autoCleanup = new WeakSet();
+/** @type {WeakMap<HTMLElement, () => void>} */
+const cleanupHooks = new WeakMap();
 
 /** @type {Map<string, Set<WeakRef<HTMLElement>>>} */
 const typeIndex = new Map();
+
+const DISCONNECT_EVENT = 'component:disconnected';
 
 function detachTypeRef(type, ref) {
     const refs = typeIndex.get(type);
@@ -34,7 +46,31 @@ function detachTypeRef(type, ref) {
 }
 
 /**
+ * Calls the handlers of `ctx` for `event.type`. Errors are logged, not thrown.
+ *
+ * @param {HTMLElement} ctx
+ * @param {Event} event
+ */
+function callHandlers(ctx, event) {
+    const snapshot = contextListeners.get(ctx)?.get(event.type);
+    if (!snapshot) return;
+
+    for (const handler of snapshot) {
+        // Skip handlers removed by an earlier handler during this dispatch.
+        const current = contextListeners.get(ctx)?.get(event.type);
+        if (current !== snapshot && !current?.includes(handler)) continue;
+
+        try {
+            handler.call(ctx, event);
+        } catch (error) {
+            console.error(`[${name}] handler for "${event.type}" threw:`, error);
+        }
+    }
+}
+
+/**
  * Register a listener for `type` events scoped to `context`.
+ * Registering the same listener again for the same `(context, type)` is ignored.
  *
  * @param {string} type - Event type string (e.g. `'sqlite:statement'`).
  * @param {function(Event): void} listener - Handler to invoke on dispatch.
@@ -47,19 +83,16 @@ export function addEventListener(type, listener, context) {
     if (!contextListeners.has(context)) {
         contextListeners.set(context, new Map());
         contextRefs.set(context, new Map());
-        if (!autoCleanup.has(context)) {
-            autoCleanup.add(context);
-            context.addEventListener(
-                'component:disconnected',
-                () => removeAllEventListeners(context),
-                { once: true }
-            );
+        if (!cleanupHooks.has(context)) {
+            const hook = () => removeAllEventListeners(context);
+            cleanupHooks.set(context, hook);
+            context.addEventListener(DISCONNECT_EVENT, hook, { once: true });
         }
     }
 
     const byType = contextListeners.get(context);
-    if (!byType.has(type)) byType.set(type, []);
-    byType.get(type).push(listener);
+    const handlers = byType.get(type) ?? [];
+    if (!handlers.includes(listener)) byType.set(type, [...handlers, listener]);
 
     const byTypeRef = contextRefs.get(context);
     if (!byTypeRef.has(type)) {
@@ -90,17 +123,20 @@ export function removeEventListener(type, listener, context) {
     const handlers = byType?.get(type);
     if (!handlers) return;
 
-    const index = handlers.indexOf(listener);
-    if (index > -1) handlers.splice(index, 1);
+    const remaining = handlers.filter((h) => h !== listener);
+    if (remaining.length === handlers.length) return;
 
-    if (handlers.length === 0) {
-        byType.delete(type);
-        const byTypeRef = contextRefs.get(context);
-        const ref = byTypeRef?.get(type);
-        if (ref) {
-            byTypeRef.delete(type);
-            detachTypeRef(type, ref);
-        }
+    if (remaining.length > 0) {
+        byType.set(type, remaining);
+        return;
+    }
+
+    byType.delete(type);
+    const byTypeRef = contextRefs.get(context);
+    const ref = byTypeRef?.get(type);
+    if (ref) {
+        byTypeRef.delete(type);
+        detachTypeRef(type, ref);
     }
 }
 
@@ -127,6 +163,13 @@ export function removeAllEventListeners(context) {
 
     contextListeners.delete(context);
     contextRefs.delete(context);
+
+    // Remove the disconnect hook so the next registration arms a fresh one.
+    const hook = cleanupHooks.get(context);
+    if (hook) {
+        cleanupHooks.delete(context);
+        context.removeEventListener(DISCONNECT_EVENT, hook);
+    }
 }
 
 /**
@@ -147,6 +190,12 @@ export function dispatchEvent(event, context = undefined) {
         context = event instanceof CustomEvent ? event.detail?.target : event.target;
     }
 
+    // Targeted dispatch: direct lookup instead of scanning all subscribers.
+    if (context) {
+        if (context instanceof HTMLElement) callHandlers(context, event);
+        return;
+    }
+
     const refs = typeIndex.get(event.type);
     if (!refs) return;
 
@@ -156,13 +205,6 @@ export function dispatchEvent(event, context = undefined) {
             detachTypeRef(event.type, ref);
             continue;
         }
-        if (context && ctx !== context) continue;
-
-        const handlers = contextListeners.get(ctx)?.get(event.type);
-        if (handlers) {
-            for (const handler of [...handlers]) {
-                handler.call(ctx, event);
-            }
-        }
+        callHandlers(ctx, event);
     }
 }
